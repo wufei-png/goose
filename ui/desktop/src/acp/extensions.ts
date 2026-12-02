@@ -156,6 +156,19 @@ export async function addConfigExtension(config: ExtensionConfig, enabled: boole
   await client.goose.configExtensionsAdd_unstable({ extension, enabled });
 }
 
+export async function testConfigExtension(
+  config: ExtensionConfig,
+  envOverrides: Record<string, string>,
+  configKey?: string
+) {
+  const extension = extensionConfigToGooseExtension(config);
+  if (extension?.type !== 'mcp') {
+    throw new Error('Only MCP extensions can be tested');
+  }
+  const client = await getAcpClient();
+  return client.goose.configExtensionsTest_unstable({ extension, envOverrides, configKey });
+}
+
 export async function removeConfigExtension(configKey: string): Promise<void> {
   const client = await getAcpClient();
   await client.goose.configExtensionsRemove_unstable({ configKey });
