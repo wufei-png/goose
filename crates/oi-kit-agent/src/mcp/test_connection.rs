@@ -1,4 +1,4 @@
-use super::{streamable_http, ClientContext, ExtensionManager, ExtensionSpec};
+use super::{ClientContext, ExtensionManager, ExtensionSpec};
 use crate::extension::{ExtensionConfig, ExtensionError};
 use rmcp::model::ProtocolVersion;
 use rmcp::service::ClientInitializeError;
@@ -14,58 +14,165 @@ pub enum ConnectionTestError {
 }
 
 impl<C: ExtensionSpec> ExtensionManager<C> {
-    /// Negotiate once, outside any session, and release the transport on return.
+    /// Negotiate once outside any session. The transport belongs to this test.
     pub async fn test_connection(
         self: &Arc<Self>,
         config: &C,
         client: &ClientContext,
     ) -> Result<ProtocolVersion, ConnectionTestError> {
-        let timeout = match config.transport() {
-            Some(
-                ExtensionConfig::Stdio { timeout, .. }
-                | ExtensionConfig::StreamableHttp { timeout, .. },
-            ) => self.timeout(*timeout),
-            None => {
-                return Err(ConnectionTestError::Failed(
-                    "Only MCP transports can be tested.".into(),
-                ))
-            }
-        };
-        let extension = tokio::time::timeout(timeout, self.start(config, None, None, client))
-            .await
-            .map_err(|_| ConnectionTestError::Failed(format!("MCP initialization timed out after {} seconds.", timeout.as_secs())))?
-            .map_err(|error| match error {
-                ExtensionError::InitializeError(error) => initialization_error(&error),
-                ExtensionError::IoError(error) => ConnectionTestError::Failed(format!("Could not start the MCP transport: {}", error.kind())),
-                ExtensionError::ProcessExit(_) => ConnectionTestError::Failed("The MCP server process exited before completing initialization.".into()),
-                ExtensionError::ConfigError(_) => ConnectionTestError::Failed("Invalid MCP configuration. Check the headers and environment variable references.".into()),
-                _ => ConnectionTestError::Failed("Could not start the MCP transport. Check the command or endpoint.".into()),
-            })?;
-        extension
-            .server_info
-            .map(|info| info.protocol_version)
-            .ok_or_else(|| {
-                ConnectionTestError::Failed(
-                    "The MCP server did not report a protocol version.".into(),
-                )
+        let manager = Arc::clone(self);
+        let config = config.clone();
+        let client = client.clone();
+        // rmcp spawns HTTP workers which can outlive a timed-out bootstrap and
+        // log raw transport errors. Scope their tasks and tracing to this probe.
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| {
+                        ConnectionTestError::Failed("Could not start the connection test.".into())
+                    })?;
+                runtime.block_on(manager.probe(&config, &client))
             })
+        })
+        .await
+        .map_err(|_| ConnectionTestError::Failed("The connection test was interrupted.".into()))?
+    }
+
+    async fn probe(
+        &self,
+        config: &C,
+        client: &ClientContext,
+    ) -> Result<ProtocolVersion, ConnectionTestError> {
+        let Some(transport) = config.transport() else {
+            return Err(ConnectionTestError::Failed(
+                "Only MCP transports can be tested.".into(),
+            ));
+        };
+        let timeout = match transport {
+            ExtensionConfig::Stdio { timeout, .. }
+            | ExtensionConfig::StreamableHttp { timeout, .. } => self.timeout(*timeout),
+        };
+        tokio::time::timeout(timeout, async {
+            let resolved = transport.clone().resolve(&super::host::Secrets(self.host.as_ref())).await
+                .map_err(|_| ConnectionTestError::Failed("Could not resolve the MCP configuration. Check its environment variable references.".into()))?;
+            let sensitive = sensitive_values(&resolved);
+            let extension = self.start_resolved(config, Some(resolved), None, None, client).await
+                .map_err(|e| connection_error(e, &sensitive))?;
+            extension.server_info.map(|info| info.protocol_version)
+                .ok_or_else(|| ConnectionTestError::Failed("The MCP server did not report a protocol version.".into()))
+        }).await.map_err(|_| ConnectionTestError::Failed(format!("MCP initialization timed out after {} seconds.", timeout.as_secs())))?
     }
 }
 
-// Transport errors can contain the entire URL, response body, or child stderr.
-// Only include structured diagnostics in text that may be displayed or copied.
-fn initialization_error(error: &ClientInitializeError) -> ConnectionTestError {
+// Redact values from the resolved configuration, including keyring references
+// and credentials embedded in arguments, headers or the endpoint.
+fn sensitive_values(transport: &ExtensionConfig) -> Vec<String> {
+    let mut values = Vec::new();
+    let envs = match transport {
+        ExtensionConfig::Stdio { args, envs, .. } => {
+            for arg in args {
+                values.push(arg.clone());
+                if let Some((_, value)) = arg.split_once('=') {
+                    values.push(value.to_owned());
+                }
+            }
+            // A stdio child also inherits Goose's process environment.
+            values.extend(std::env::vars_os().filter_map(|(key, value)| {
+                let key = key.to_string_lossy().to_ascii_uppercase();
+                ["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"]
+                    .iter()
+                    .any(|part| key.contains(part))
+                    .then(|| value.into_string().ok())
+                    .flatten()
+            }));
+            envs
+        }
+        ExtensionConfig::StreamableHttp {
+            uri, envs, headers, ..
+        } => {
+            values.push(uri.clone());
+            if let Ok(url) = url::Url::parse(uri) {
+                values.push(url.username().to_owned());
+                values.extend(url.password().map(str::to_owned));
+                values.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
+            }
+            for value in headers.values() {
+                values.push(value.clone());
+                if let Some((_, credential)) = value.split_once(' ') {
+                    values.push(credential.trim().to_owned());
+                }
+            }
+            envs
+        }
+    };
+    values.extend(envs.get_env().into_values());
+    values.retain(|value| !value.is_empty());
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
+fn with_detail(summary: String, detail: &str, sensitive: &[String]) -> String {
+    let detail = detail.trim();
+    // Never truncate an unredacted value in the middle of a secret.
+    if detail.is_empty() || detail.len() > 4096 {
+        return summary;
+    }
+    let mut detail = detail.to_owned();
+    for secret in sensitive {
+        detail = detail.replace(secret, "[REDACTED]");
+    }
+    detail.retain(|c| c == '\n' || !c.is_control());
+    format!("{summary}\n{detail}")
+}
+
+fn connection_error(error: ExtensionError, sensitive: &[String]) -> ConnectionTestError {
+    let message = match error {
+        ExtensionError::InitializeError(error) => return initialization_error(&error, sensitive),
+        ExtensionError::ProcessExit(error) => {
+            let cause = initialization_error(&error.source, sensitive);
+            with_detail(
+                format!("MCP process exited during initialization. {cause}"),
+                &error.stderr,
+                sensitive,
+            )
+        }
+        ExtensionError::IoError(error) => {
+            let cause = error
+                .raw_os_error()
+                .map(std::io::Error::from_raw_os_error)
+                .unwrap_or_else(|| error.kind().into());
+            format!("Could not start the MCP transport: {cause}.")
+        }
+        ExtensionError::ConfigError(detail) => {
+            with_detail("Invalid MCP configuration.".into(), &detail, sensitive)
+        }
+        _ => "Could not start the MCP transport. Check the command or endpoint.".into(),
+    };
+    ConnectionTestError::Failed(message)
+}
+
+fn initialization_error(
+    error: &ClientInitializeError,
+    sensitive: &[String],
+) -> ConnectionTestError {
     use ClientInitializeError::*;
     if let LegacyFallbackFailed { fallback, .. } = error {
-        return initialization_error(fallback);
+        return initialization_error(fallback, sensitive);
     }
-    if error.is_authorization_required() || streamable_http::is_oauth_auth_failure(error) {
+    if error.is_authorization_required() || error.auth_challenge().is_some() {
         return ConnectionTestError::SignInRequired;
     }
     let message = match error {
-        JsonRpcError(data) => format!(
-            "The MCP server returned JSON-RPC error {} during initialization.",
-            data.code.0
+        JsonRpcError(data) => with_detail(
+            format!(
+                "MCP initialization returned JSON-RPC error {}.",
+                data.code.0
+            ),
+            &data.message,
+            sensitive,
         ),
         NoCompatibleProtocolVersion { .. } => {
             "The client and server have no compatible MCP protocol version.".into()
@@ -78,15 +185,27 @@ fn initialization_error(error: &ClientInitializeError) -> ConnectionTestError {
             Some(StreamableHttpError::HttpStatus(status)) => {
                 format!("The MCP endpoint returned HTTP {}.", status.status)
             }
-            Some(StreamableHttpError::Client(error)) if error.status().is_some() => format!(
-                "The MCP endpoint returned HTTP {}.",
-                error.status().unwrap()
-            ),
+            Some(StreamableHttpError::Client(error)) => match error.status() {
+                Some(status) => format!("The MCP endpoint returned HTTP {status}."),
+                None if error.is_timeout() => {
+                    "The HTTP request to the MCP endpoint timed out.".into()
+                }
+                None if error.is_builder() => "The MCP endpoint URL is invalid.".into(),
+                None => "Could not establish an HTTP connection to the MCP endpoint.".into(),
+            },
             Some(StreamableHttpError::UnexpectedContentType(_)) => {
                 "The MCP endpoint returned an unexpected content type.".into()
             }
-            Some(StreamableHttpError::UnexpectedServerResponse(_)) => {
-                "The MCP endpoint returned an invalid response.".into()
+            Some(StreamableHttpError::UnexpectedServerResponse(response)) => {
+                let status = response
+                    .strip_prefix("HTTP ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|code| code.parse::<u16>().ok())
+                    .and_then(|code| reqwest::StatusCode::from_u16(code).ok());
+                match status {
+                    Some(status) => format!("The MCP endpoint returned HTTP {status}."),
+                    None => "The MCP endpoint returned an invalid response.".into(),
+                }
             }
             _ => "Could not connect to the MCP server. Check the endpoint and network connection."
                 .into(),

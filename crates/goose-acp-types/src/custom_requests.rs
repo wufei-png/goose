@@ -590,6 +590,9 @@ pub type GetExtensionsResponse = GetConfigExtensionsResponse;
 #[serde(rename_all = "camelCase")]
 pub struct TestConfigExtensionRequest {
     pub extension: GooseExtension,
+    /// Original saved configuration when testing edits to an existing extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_key: Option<String>,
     /// Unsaved environment values, used only for this handshake.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env_overrides: HashMap<String, String>,

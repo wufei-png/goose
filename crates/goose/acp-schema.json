@@ -1803,6 +1803,13 @@
         "extension": {
           "$ref": "#/$defs/GooseExtension"
         },
+        "configKey": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Original saved configuration when testing edits to an existing extension."
+        },
         "envOverrides": {
           "type": "object",
           "additionalProperties": {

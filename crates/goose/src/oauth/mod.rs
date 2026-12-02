@@ -210,6 +210,15 @@ fn access_token_needs_refresh(stored_credentials: &StoredCredentials) -> bool {
     expires_in.as_secs().saturating_sub(elapsed) < REFRESH_BUFFER_SECS
 }
 
+/// Read a usable grant for a noninteractive connection test without refreshing or saving it.
+pub(crate) async fn stored_access_token(name: &str) -> Option<String> {
+    let stored = GooseCredentialStore::new(name.into()).load().await.ok()??;
+    if access_token_needs_refresh(&stored) {
+        return None;
+    }
+    Some(stored.token_response?.access_token().secret().to_owned())
+}
+
 fn configure_static_client(
     auth_manager: &mut AuthorizationManager,
     static_client: Option<&StaticOAuthClientConfig>,

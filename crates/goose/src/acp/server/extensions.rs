@@ -1,5 +1,5 @@
 use super::*;
-use crate::agents::extension::Envs;
+use crate::agents::extension::{Envs, TransportConfig};
 use crate::config::extensions::ExtensionEntry;
 use agent_client_protocol::schema::v1::{HttpHeader, McpServer, McpServerHttp, McpServerStdio};
 use std::collections::HashSet;
@@ -65,21 +65,88 @@ impl AcpConnection {
         &self,
         req: TestConfigExtensionRequest,
     ) -> Result<TestConfigExtensionResponse, agent_client_protocol::Error> {
-        use oi_kit_agent::extension::ExtensionConfig as TransportConfig;
         use oi_kit_agent::mcp::ConnectionTestError;
 
         let mut config = goose_extension_to_config_without_secrets(req.extension)?;
-        match &mut config {
-            ExtensionConfig::External(
-                TransportConfig::Stdio { envs, .. } | TransportConfig::StreamableHttp { envs, .. },
+        let ExtensionConfig::External(transport) = &mut config else {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Only MCP extensions can be tested"));
+        };
+        let saved = req.config_key.and_then(|key| {
+            crate::config::extensions::get_all_extensions()
+                .into_iter()
+                .find(|entry| entry.config.key() == key)
+                .map(|entry| entry.config)
+        });
+        let stored_env = match (transport, saved) {
+            (
+                TransportConfig::Stdio {
+                    cmd,
+                    args,
+                    cwd,
+                    envs,
+                    ..
+                },
+                Some(ExtensionConfig::External(TransportConfig::Stdio {
+                    cmd: saved_cmd,
+                    args: saved_args,
+                    cwd: saved_cwd,
+                    envs: saved_env,
+                    ..
+                })),
             ) => {
-                *envs = Envs::new(req.env_overrides);
+                *cwd = saved_cwd;
+                if *cmd == saved_cmd && *args == saved_args {
+                    *envs = saved_env;
+                }
+                envs
             }
-            _ => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data("Only MCP extensions can be tested"))
+            (
+                TransportConfig::StreamableHttp {
+                    name,
+                    uri,
+                    socket,
+                    headers,
+                    env_keys,
+                    envs,
+                    ..
+                },
+                Some(ExtensionConfig::External(TransportConfig::StreamableHttp {
+                    name: saved_name,
+                    uri: saved_uri,
+                    socket: saved_socket,
+                    headers: saved_headers,
+                    env_keys: saved_keys,
+                    envs: saved_env,
+                    ..
+                })),
+            ) if *uri == saved_uri && *socket == saved_socket => {
+                *envs = saved_env;
+                // The existing OAuth store is keyed by name. Only use a grant for
+                // the saved destination, including inputs that can change its URL or routing.
+                if *name == saved_name
+                    && socket.is_none()
+                    && *headers == saved_headers
+                    && *env_keys == saved_keys
+                    && req.env_overrides.is_empty()
+                    && !headers
+                        .keys()
+                        .any(|h| h.eq_ignore_ascii_case("authorization"))
+                {
+                    if let Some(token) = crate::oauth::stored_access_token(name).await {
+                        headers.insert("Authorization".into(), format!("Bearer {token}"));
+                    }
+                }
+                envs
             }
-        }
+            (
+                TransportConfig::Stdio { envs, .. } | TransportConfig::StreamableHttp { envs, .. },
+                _,
+            ) => envs,
+        };
+        let mut values = stored_env.get_env();
+        values.extend(req.env_overrides);
+        *stored_env = Envs::new(values);
         let client = client_context(
             &self.services.goose_platform,
             self.client_mcp_host_info.get().cloned(),

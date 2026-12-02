@@ -433,16 +433,37 @@ fn test_config_extension_connection_uses_draft_without_persisting_it() {
             connected
         );
         params["extension"]["server"]["url"] = json!(draft.url);
-        assert_eq!(
-            send_custom(conn.cx(), method, params.clone())
-                .await
-                .unwrap(),
-            json!({"status": "signInRequired"})
-        );
+        let rejected = send_custom(conn.cx(), method, params.clone())
+            .await
+            .unwrap();
+        assert_eq!(rejected["status"], "failed");
+        assert!(rejected["message"].as_str().unwrap().contains("401"));
         params["envOverrides"] = json!({ (KEY): "draft-value" });
         assert_eq!(
             send_custom(conn.cx(), method, params).await.unwrap(),
             connected
+        );
+        let legacy =
+            McpFixture::with_max_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25).await;
+        let mut simple = json!({"extension":{"type":"mcp","server":{"type":"http","name":"local","url":legacy.url},"timeout":5}});
+        assert_eq!(
+            send_custom(conn.cx(), method, simple.clone())
+                .await
+                .unwrap(),
+            json!({"status":"connected","protocolVersion":"2025-11-25"})
+        );
+        let oauth = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Bearer realm=\"fixture\""),
+            )
+            .mount(&oauth)
+            .await;
+        simple["extension"]["server"]["url"] = json!(oauth.uri());
+        assert_eq!(
+            send_custom(conn.cx(), method, simple).await.unwrap(),
+            json!({"status":"signInRequired"})
         );
         assert_eq!(config.get_secret::<String>(KEY).unwrap(), "stored-value");
         assert_eq!(std::fs::read(config_path).unwrap(), before);
@@ -450,27 +471,120 @@ fn test_config_extension_connection_uses_draft_without_persisting_it() {
 }
 
 #[test]
-#[cfg(unix)]
 #[serial]
-fn test_config_extension_connection_keeps_process_secrets_out_of_diagnostics() {
+fn test_config_extension_connection_binds_stored_grant_to_saved_endpoint() {
+    use serde_json::json;
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
         let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let saved =
+            McpFixture::requiring_header("authorization", "Bearer fixture-access-token").await;
+        let other =
+            McpFixture::requiring_header("authorization", "Bearer fixture-access-token").await;
+        // This legacy inline value is intentionally absent from the Desktop's wire draft.
+        goose::config::extensions::set_extension(serde_json::from_value(json!({
+            "enabled": false, "type":"streamable_http", "name":"saved-oauth", "uri":"$FIXTURE_URL",
+            "envs": {"FIXTURE_URL":saved.url}
+        })).unwrap());
+        goose::config::Config::global().set_secret("oauth_creds_saved-oauth", &json!({
+            "client_id":"fixture", "token_response":{"access_token":"fixture-access-token","token_type":"bearer"}
+        })).unwrap();
+        let method = "_goose/unstable/config/extensions/test";
+        let mut params = json!({"configKey":"saved-oauth", "extension":{
+            "type":"mcp","server":{"name":"saved-oauth","type":"http","url":"$FIXTURE_URL"},"timeout":5
+        }});
+        assert_eq!(
+            send_custom(conn.cx(), method, params.clone())
+                .await
+                .unwrap()["status"],
+            "connected"
+        );
+        params["envOverrides"] = json!({"FIXTURE_URL":other.url});
+        let rejected = send_custom(conn.cx(), method, params).await.unwrap();
+        assert_eq!(rejected["status"], "failed");
+        assert!(rejected["message"].as_str().unwrap().contains("401"));
+    });
+}
+
+#[test]
+#[cfg(unix)]
+#[serial]
+fn test_config_extension_connection_uses_working_dir_and_redacts_process_errors() {
+    use serde_json::json;
+    let default_dir = tempfile::tempdir().unwrap();
+    let saved_dir = tempfile::tempdir().unwrap();
+    for (dir, label) in [
+        (&default_dir, "default directory"),
+        (&saved_dir, "saved directory"),
+    ] {
+        std::fs::write(
+            dir.path().join("diagnose.sh"),
+            format!("echo 'Missing addon in {label}:' \"$TEST_VALUE\" >&2; exit 1"),
+        )
+        .unwrap();
+    }
+    let _guard = env_lock::lock_env([("GOOSE_WORKING_DIR", default_dir.path().to_str())]);
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        goose::config::extensions::set_extension(serde_json::from_value(json!({
+            "enabled":false, "type":"stdio", "name":"exits-early", "cmd":"sh", "args":["diagnose.sh"], "cwd":saved_dir.path(),
+            "envs":{"TEST_VALUE":"saved-fixture-secret"}
+        })).unwrap());
+        let mut params = json!({"configKey":"exits-early","extension":{
+            "type":"mcp","server":{"name":"exits-early","command":"sh","args":["diagnose.sh"],"env":[]},"timeout":5
+        }});
+        for (label, secret) in [
+            ("saved directory", "saved-fixture-secret"),
+            ("default directory", "draft-fixture-secret"),
+        ] {
+            let result = send_custom(
+                conn.cx(),
+                "_goose/unstable/config/extensions/test",
+                params.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["status"], "failed");
+            let message = result["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("Missing addon in {label}: [REDACTED]")),
+                "{message}"
+            );
+            assert!(!message.contains(secret));
+            params.as_object_mut().unwrap().remove("configKey");
+            params["envOverrides"] = json!({"TEST_VALUE":"draft-fixture-secret"});
+        }
+    });
+}
+
+#[test]
+#[serial]
+fn test_config_extension_connection_timeout_closes_stalled_transport() {
+    use tokio::io::AsyncReadExt;
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert!(request.starts_with(b"POST "));
+        });
         let result = send_custom(conn.cx(), "_goose/unstable/config/extensions/test", serde_json::json!({
-            "extension": {
-                "type": "mcp",
-                "server": {"name": "exits-early", "command": "sh", "args": ["-c", "echo \"$TEST_VALUE\" >&2; exit 1"], "env": []},
-                "timeout": 5
-            },
-            "envOverrides": {"TEST_VALUE": "private-fixture-value"}
+            "extension":{"type":"mcp","server":{"name":"slow","type":"http","url":endpoint},"timeout":1}
         })).await.unwrap();
         assert_eq!(result["status"], "failed");
-        assert!(result["message"]
-            .as_str()
-            .unwrap()
-            .contains("process exited"));
-        assert!(!result.to_string().contains("private-fixture-value"));
+        assert!(result["message"].as_str().unwrap().contains("timed out"));
+        tokio::time::timeout(Duration::from_secs(3), closed)
+            .await
+            .expect("test transport stayed open")
+            .unwrap();
     });
 }
 

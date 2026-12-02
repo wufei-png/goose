@@ -210,7 +210,7 @@ impl<C: ExtensionSpec> ExtensionSlot<C> {
                     .start(
                         &self.config,
                         self.placement.as_ref(),
-                        Some(&self.scope_id),
+                        &self.scope_id,
                         &self.client,
                     )
                     .await
@@ -668,15 +668,27 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         self: &Arc<Self>,
         config: &C,
         placement: Option<&Placement>,
-        session_id: Option<&str>,
+        session_id: &str,
         client: &ClientContext,
     ) -> ExtensionResult<Extension<C>> {
         let resolved_config = self.resolve_transport(config).await?;
+        self.start_resolved(config, resolved_config, placement, Some(session_id), client)
+            .await
+    }
+
+    async fn start_resolved(
+        &self,
+        config: &C,
+        resolved_config: Option<TransportConfig>,
+        placement: Option<&Placement>,
+        session_id: Option<&str>,
+        client: &ClientContext,
+    ) -> ExtensionResult<Extension<C>> {
         let client_working_dir = match &resolved_config {
             Some(TransportConfig::Stdio { cwd: Some(cwd), .. }) => PathBuf::from(cwd),
             _ => placement
                 .map(|placement| placement.working_dir.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| self.host.default_working_dir()),
         };
         let container = placement.and_then(|placement| placement.container.as_ref());
 

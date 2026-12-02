@@ -25,7 +25,7 @@ use crate::mcp::client::McpCallContext as ToolCallContext;
 use crate::mcp::client::{ConnectContext, McpClient, McpClientTrait};
 
 /// Retry with OAuth for typed auth challenges and wrapped bare HTTP 401 responses.
-pub(super) fn is_oauth_auth_failure(err: &ClientInitializeError) -> bool {
+fn is_oauth_auth_failure(err: &ClientInitializeError) -> bool {
     let ClientInitializeError::TransportError {
         error: DynamicTransportError { error, .. },
         ..
