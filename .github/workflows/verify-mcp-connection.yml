@@ -1,0 +1,32 @@
+name: Verify MCP connection test
+on:
+  push:
+    branches: [verify/mcp-connection-13493]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "0"
+  GOOSE_DISABLE_KEYRING: "1"
+  RUST_MIN_STACK: "8388608"
+jobs:
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+        with:
+          cache: false
+          components: clippy
+          rustflags: ""
+      - run: sudo apt-get update -qq && sudo apt-get install -y libdbus-1-dev libxcb1-dev
+      - name: Real local MCP fixtures through ACP
+        run: cargo test --locked -p goose --features rustls-tls --test acp_custom_requests_test test_config_extension_connection
+      - name: Check ACP schema from the dispatch table
+        run: |
+          cargo run --locked -p goose --features rustls-tls --bin generate-acp-schema > /dev/null
+          git diff --exit-code -- crates/goose/acp-schema.json crates/goose/acp-meta.json
+      - name: Clippy
+        run: cargo clippy --locked -p goose -p oi-kit-agent -p goose-acp-types --features goose/rustls-tls --lib -- -D warnings

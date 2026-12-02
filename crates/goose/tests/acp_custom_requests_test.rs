@@ -397,6 +397,85 @@ fn test_live_voice_availability_is_bound_to_an_accessible_main_session() {
 
 #[test]
 #[serial]
+fn test_config_extension_connection_uses_draft_without_persisting_it() {
+    use serde_json::json;
+
+    const KEY: &str = "GOOSE_TEST_CONNECTION_TOKEN";
+    let _guard = env_lock::lock_env([(KEY, None::<&str>)]);
+    let config_path = write_acp_global_config(DEFAULT_ACP_TEST_CONFIG)
+        .join(goose::config::base::CONFIG_YAML_NAME);
+    let config = goose::config::Config::global();
+    config.set_secret(KEY, &"stored-value").unwrap();
+
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let before = std::fs::read(&config_path).unwrap();
+        let saved = McpFixture::requiring_header("x-fixture-token", "stored-value").await;
+        let draft = McpFixture::requiring_header("x-fixture-token", "draft-value").await;
+        let method = "_goose/unstable/config/extensions/test";
+        let mut params = json!({
+            "extension": {
+                "type": "mcp",
+                "server": {
+                    "type": "http", "name": "test-connection", "url": saved.url,
+                    "headers": [{"name": "x-fixture-token", "value": format!("${KEY}")}]
+                },
+                "envKeys": [KEY],
+                "timeout": 5
+            }
+        });
+        let connected = json!({"status": "connected", "protocolVersion": "2026-07-28"});
+        assert_eq!(
+            send_custom(conn.cx(), method, params.clone())
+                .await
+                .unwrap(),
+            connected
+        );
+        params["extension"]["server"]["url"] = json!(draft.url);
+        assert_eq!(
+            send_custom(conn.cx(), method, params.clone())
+                .await
+                .unwrap(),
+            json!({"status": "signInRequired"})
+        );
+        params["envOverrides"] = json!({ (KEY): "draft-value" });
+        assert_eq!(
+            send_custom(conn.cx(), method, params).await.unwrap(),
+            connected
+        );
+        assert_eq!(config.get_secret::<String>(KEY).unwrap(), "stored-value");
+        assert_eq!(std::fs::read(config_path).unwrap(), before);
+    });
+}
+
+#[test]
+#[cfg(unix)]
+#[serial]
+fn test_config_extension_connection_keeps_process_secrets_out_of_diagnostics() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let result = send_custom(conn.cx(), "_goose/unstable/config/extensions/test", serde_json::json!({
+            "extension": {
+                "type": "mcp",
+                "server": {"name": "exits-early", "command": "sh", "args": ["-c", "echo \"$TEST_VALUE\" >&2; exit 1"], "env": []},
+                "timeout": 5
+            },
+            "envOverrides": {"TEST_VALUE": "private-fixture-value"}
+        })).await.unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("process exited"));
+        assert!(!result.to_string().contains("private-fixture-value"));
+    });
+}
+
+#[test]
+#[serial]
 fn test_custom_get_extensions() {
     let config_key = "test-stdio-acp-mutation-flow";
     let _guard = env_lock::lock_env([("EXTENSIONS", None::<&str>)]);

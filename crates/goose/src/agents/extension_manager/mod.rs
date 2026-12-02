@@ -270,6 +270,14 @@ impl ExtensionManager {
         self.runtime.resolve(set).await
     }
 
+    pub(crate) async fn test_connection(
+        &self,
+        config: &ExtensionConfig,
+        client: &ClientContext,
+    ) -> Result<rmcp::model::ProtocolVersion, extension_runtime::ConnectionTestError> {
+        self.runtime.test_connection(config, client).await
+    }
+
     #[cfg(test)]
     pub(crate) fn runtime(&self) -> &Arc<extension_runtime::ExtensionManager<ExtensionConfig>> {
         &self.runtime

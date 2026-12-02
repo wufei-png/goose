@@ -584,6 +584,29 @@ pub struct GetConfigExtensionsResponse {
 pub type GetExtensionsRequest = GetConfigExtensionsRequest;
 pub type GetExtensionsResponse = GetConfigExtensionsResponse;
 
+/// Test an MCP connection without saving the configuration or starting OAuth.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/config/extensions/test", response = TestConfigExtensionResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConfigExtensionRequest {
+    pub extension: GooseExtension,
+    /// Unsaved environment values, used only for this handshake.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env_overrides: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TestConfigExtensionResponse {
+    Connected { protocol_version: String },
+    SignInRequired,
+    Failed { message: String },
+}
+
 /// Persist a new extension to the user's global goose config.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(method = "_goose/unstable/config/extensions/add", response = EmptyResponse)]

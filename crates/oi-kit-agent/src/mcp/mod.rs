@@ -39,6 +39,7 @@ pub mod malware_check;
 mod operation;
 mod stdio;
 mod streamable_http;
+mod test_connection;
 pub mod tool_schema_normalize;
 
 pub use batch::{ResultNotification, ToolCallBatch};
@@ -49,6 +50,7 @@ pub use host::{
 pub use lease::{CallRequest, ExtensionLease, ExtensionSet, LeaseId};
 pub use operation::{ExtensionOperation, ExtensionSource};
 pub use stdio::{docker_exec, spawn as spawn_stdio};
+pub use test_connection::ConnectionTestError;
 
 type McpClientBox = Arc<dyn McpClientTrait>;
 
@@ -208,7 +210,7 @@ impl<C: ExtensionSpec> ExtensionSlot<C> {
                     .start(
                         &self.config,
                         self.placement.as_ref(),
-                        &self.scope_id,
+                        Some(&self.scope_id),
                         &self.client,
                     )
                     .await
@@ -666,7 +668,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         self: &Arc<Self>,
         config: &C,
         placement: Option<&Placement>,
-        session_id: &str,
+        session_id: Option<&str>,
         client: &ClientContext,
     ) -> ExtensionResult<Extension<C>> {
         let resolved_config = self.resolve_transport(config).await?;
@@ -715,7 +717,8 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
                     name: name.clone(),
                     headers: headers.clone(),
                     static_oauth_client,
-                    auth: self.host.auth(),
+                    // Testing a draft must never open a browser or use an existing OAuth grant.
+                    auth: session_id.and_then(|_| self.host.auth()),
                     ctx: ctx(*timeout, client_working_dir),
                 };
                 streamable_http::connect(params, socket.as_deref()).await?
@@ -728,7 +731,9 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
                 ..
             }) => {
                 let mut envs = envs.get_env();
-                envs.insert("AGENT_SESSION_ID".to_string(), session_id.to_string());
+                if let Some(session_id) = session_id {
+                    envs.insert("AGENT_SESSION_ID".to_string(), session_id.to_string());
+                }
                 Box::new(
                     stdio::connect(
                         self.host.as_ref(),

@@ -61,6 +61,49 @@ impl AcpConnection {
         })
     }
 
+    pub(super) async fn on_test_config_extension(
+        &self,
+        req: TestConfigExtensionRequest,
+    ) -> Result<TestConfigExtensionResponse, agent_client_protocol::Error> {
+        use oi_kit_agent::extension::ExtensionConfig as TransportConfig;
+        use oi_kit_agent::mcp::ConnectionTestError;
+
+        let mut config = goose_extension_to_config_without_secrets(req.extension)?;
+        match &mut config {
+            ExtensionConfig::External(
+                TransportConfig::Stdio { envs, .. } | TransportConfig::StreamableHttp { envs, .. },
+            ) => {
+                *envs = Envs::new(req.env_overrides);
+            }
+            _ => {
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Only MCP extensions can be tested"))
+            }
+        }
+        let client = client_context(
+            &self.services.goose_platform,
+            self.client_mcp_host_info.get().cloned(),
+        );
+        Ok(
+            match self
+                .services
+                .extension_manager
+                .test_connection(&config, &client)
+                .await
+            {
+                Ok(version) => TestConfigExtensionResponse::Connected {
+                    protocol_version: version.to_string(),
+                },
+                Err(ConnectionTestError::SignInRequired) => {
+                    TestConfigExtensionResponse::SignInRequired
+                }
+                Err(ConnectionTestError::Failed(message)) => {
+                    TestConfigExtensionResponse::Failed { message }
+                }
+            },
+        )
+    }
+
     pub(super) async fn on_add_config_extension(
         &self,
         req: AddConfigExtensionRequest,
