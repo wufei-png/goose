@@ -3,7 +3,7 @@ use crate::extension::{ExtensionConfig, ExtensionError};
 use rmcp::model::ProtocolVersion;
 use rmcp::service::ClientInitializeError;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionTestError {
@@ -54,15 +54,34 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
             ExtensionConfig::Stdio { timeout, .. }
             | ExtensionConfig::StreamableHttp { timeout, .. } => self.timeout(*timeout),
         };
-        tokio::time::timeout(timeout, async {
-            let resolved = transport.clone().resolve(&super::host::Secrets(self.host.as_ref())).await
-                .map_err(|_| ConnectionTestError::Failed("Could not resolve the MCP configuration. Check its environment variable references.".into()))?;
-            let sensitive = sensitive_values(&resolved);
-            let extension = self.start_resolved(config, Some(resolved), None, None, client).await
-                .map_err(|e| connection_error(e, &sensitive))?;
-            extension.server_info.map(|info| info.protocol_version)
-                .ok_or_else(|| ConnectionTestError::Failed("The MCP server did not report a protocol version.".into()))
-        }).await.map_err(|_| ConnectionTestError::Failed(format!("MCP initialization timed out after {} seconds.", timeout.as_secs())))?
+        let handshake = async {
+            let resolved = self.resolve_transport(config).await.map_err(|_| {
+                ConnectionTestError::Failed(
+                    "Could not resolve the MCP configuration. Check its environment variable references.".into()
+                )
+            })?;
+            let sensitive = resolved.as_ref().map(sensitive_values).unwrap_or_default();
+            let extension = self
+                .start_resolved(config, resolved, None, None, client)
+                .await
+                .map_err(|error| connection_error(error, &sensitive))?;
+            extension
+                .server_info
+                .map(|info| info.protocol_version)
+                .ok_or_else(|| {
+                    ConnectionTestError::Failed(
+                        "The MCP server did not report a protocol version.".into(),
+                    )
+                })
+        };
+        tokio::time::timeout(timeout, handshake)
+            .await
+            .map_err(|_| {
+                ConnectionTestError::Failed(format!(
+                    "MCP initialization timed out after {} seconds.",
+                    timeout.as_secs()
+                ))
+            })?
     }
 }
 
@@ -108,23 +127,32 @@ fn sensitive_values(transport: &ExtensionConfig) -> Vec<String> {
         }
     };
     values.extend(envs.get_env().into_values());
-    values.retain(|value| !value.is_empty());
+    let mut values: Vec<_> = values
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect();
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
     values
 }
 
 fn with_detail(summary: String, detail: &str, sensitive: &[String]) -> String {
+    static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?im)(\b(?:bearer|basic)\s+|[\w-]*(?:token|secret|password|api[_-]?key|authorization|cookie)[\w-]*["']?\s*[:=]\s*)[^\r\n]+"#).unwrap()
+    });
     let detail = detail.trim();
     // Never truncate an unredacted value in the middle of a secret.
-    if detail.is_empty() || detail.len() > 4096 {
+    if detail.is_empty() || detail.len() > 4096 || detail.contains("PRIVATE KEY-----") {
         return summary;
     }
-    let mut detail = detail.to_owned();
+    let mut detail = CREDENTIAL.replace_all(detail, "${1}\0").into_owned();
     for secret in sensitive {
-        detail = detail.replace(secret, "[REDACTED]");
+        // A sentinel keeps subsequent short values from matching the replacement text.
+        detail = detail.replace(secret, "\0");
     }
-    detail.retain(|c| c == '\n' || !c.is_control());
+    detail.retain(|c| matches!(c, '\n' | '\0') || !c.is_control());
+    let detail = detail.replace('\0', "[REDACTED]");
     format!("{summary}\n{detail}")
 }
 
