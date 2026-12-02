@@ -219,6 +219,10 @@ impl ExtensionAuth for GooseAuth {
         Box::new(GooseCredentialStore::new(name.to_string()))
     }
 
+    fn stored_access_token(&self, name: &str, resource_url: &str) -> Option<String> {
+        crate::oauth::stored_access_token(name, resource_url)
+    }
+
     async fn authorize(
         &self,
         uri: &str,
@@ -274,8 +278,11 @@ impl ExtensionManager {
         &self,
         config: &ExtensionConfig,
         client: &ClientContext,
+        use_stored_grant: bool,
     ) -> Result<rmcp::model::ProtocolVersion, extension_runtime::ConnectionTestError> {
-        self.runtime.test_connection(config, client).await
+        self.runtime
+            .test_connection(config, client, use_stored_grant)
+            .await
     }
 
     #[cfg(test)]

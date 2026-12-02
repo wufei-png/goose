@@ -70,6 +70,9 @@ pub async fn spawn(mut command: Command, ctx: ConnectContext) -> ExtensionResult
         );
     }
 
+    // rmcp also schedules an asynchronous reap. Kill the child even if its
+    // runtime is torn down before that task runs.
+    command.kill_on_drop(true);
     let (transport, mut stderr) = spawn_long_lived_mcp_subprocess(command).await?;
     let mut stderr = stderr.take().ok_or_else(|| {
         ExtensionError::SetupError("failed to attach child process stderr".to_owned())

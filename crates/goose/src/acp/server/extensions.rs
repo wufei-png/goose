@@ -78,6 +78,7 @@ impl AcpConnection {
                 .find(|entry| entry.config.key() == key)
                 .map(|entry| entry.config)
         });
+        let mut use_stored_grant = false;
         let stored_env = match (transport, saved) {
             (
                 TransportConfig::Stdio {
@@ -122,21 +123,14 @@ impl AcpConnection {
                 })),
             ) if *uri == saved_uri && *socket == saved_socket => {
                 *envs = saved_env;
-                // The existing OAuth store is keyed by name. Only use a grant for
-                // the saved destination, including inputs that can change its URL or routing.
-                if *name == saved_name
+                use_stored_grant = *name == saved_name
                     && socket.is_none()
                     && *headers == saved_headers
                     && *env_keys == saved_keys
                     && req.env_overrides.is_empty()
                     && !headers
                         .keys()
-                        .any(|h| h.eq_ignore_ascii_case("authorization"))
-                {
-                    if let Some(token) = crate::oauth::stored_access_token(name).await {
-                        headers.insert("Authorization".into(), format!("Bearer {token}"));
-                    }
-                }
+                        .any(|h| h.eq_ignore_ascii_case("authorization"));
                 envs
             }
             (
@@ -155,7 +149,7 @@ impl AcpConnection {
             match self
                 .services
                 .extension_manager
-                .test_connection(&config, &client)
+                .test_connection(&config, &client, use_stored_grant)
                 .await
             {
                 Ok(version) => TestConfigExtensionResponse::Connected {

@@ -108,6 +108,11 @@ pub trait ExtensionHost<C: ExtensionSpec>: Send + Sync {
 pub trait ExtensionAuth: Send + Sync {
     fn credential_store(&self, name: &str) -> Box<dyn CredentialStore>;
 
+    /// A current access token bound to this resource, without refresh or sign-in.
+    fn stored_access_token(&self, _name: &str, _resource_url: &str) -> Option<String> {
+        None
+    }
+
     async fn authorize(
         &self,
         uri: &str,

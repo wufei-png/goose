@@ -729,7 +729,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
                     name: name.clone(),
                     headers: headers.clone(),
                     static_oauth_client,
-                    // Testing a draft must never open a browser or use an existing OAuth grant.
+                    // Only a session can start an interactive OAuth flow.
                     auth: session_id.and_then(|_| self.host.auth()),
                     ctx: ctx(*timeout, client_working_dir),
                 };

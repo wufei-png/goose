@@ -211,8 +211,9 @@ fn access_token_needs_refresh(stored_credentials: &StoredCredentials) -> bool {
 }
 
 /// Read a usable grant for a noninteractive connection test without refreshing or saving it.
-pub(crate) async fn stored_access_token(name: &str) -> Option<String> {
-    let stored = GooseCredentialStore::new(name.into()).load().await.ok()??;
+pub(crate) fn stored_access_token(name: &str, resource_url: &str) -> Option<String> {
+    let stored =
+        GooseCredentialStore::for_resource(name.into(), resource_url).bound_credentials()?;
     if access_token_needs_refresh(&stored) {
         return None;
     }
@@ -315,7 +316,7 @@ pub async fn oauth_flow_with_challenge(
 ) -> Result<AuthorizationManager, anyhow::Error> {
     let env_client = env_static_oauth_client();
     let static_client = static_client.or(env_client.as_ref());
-    let credential_store = GooseCredentialStore::new(name.clone());
+    let credential_store = GooseCredentialStore::for_resource(name.clone(), mcp_server_url);
     let mut auth_manager = AuthorizationManager::new(mcp_server_url).await?;
     auth_manager.set_credential_store(credential_store.clone());
 
@@ -494,7 +495,7 @@ pub async fn oauth_flow_with_challenge(
         Some(scopes) => scopes.iter().map(|scope| scope.to_string()).collect(),
         None => auth_manager.get_current_scopes().await,
     };
-    credential_store.save_with_requested_scopes(
+    credential_store.save_authorized_grant(
         StoredCredentials::new(
             client_id,
             token_response,

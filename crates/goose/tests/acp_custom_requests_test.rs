@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+#[path = "fixtures/binary.rs"]
+mod binary;
 #[allow(dead_code)]
 #[path = "acp_common_tests/mod.rs"]
 mod common_tests;
@@ -471,6 +473,7 @@ fn test_config_extension_connection_uses_draft_without_persisting_it() {
                 .unwrap(),
             json!({"status":"connected","protocolVersion":"2025-11-25"})
         );
+        assert_eq!(legacy.active_session_count().await, 0);
         let oauth = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(
@@ -481,11 +484,24 @@ fn test_config_extension_connection_uses_draft_without_persisting_it() {
             .await;
         simple["extension"]["server"]["url"] = json!(oauth.uri());
         assert_eq!(
-            send_custom(conn.cx(), TEST_CONNECTION, simple)
+            send_custom(conn.cx(), TEST_CONNECTION, simple.clone())
                 .await
                 .unwrap(),
             json!({"status":"signInRequired"})
         );
+        oauth.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Basic realm=\"fixture\""),
+            )
+            .mount(&oauth)
+            .await;
+        let basic = send_custom(conn.cx(), TEST_CONNECTION, simple)
+            .await
+            .unwrap();
+        assert_eq!(basic["status"], "failed");
+        assert!(basic["message"].as_str().unwrap().contains("401"));
         assert_eq!(config.get_secret::<String>(KEY).unwrap(), "stored-value");
         assert_eq!(std::fs::read(config_path).unwrap(), before);
     });
@@ -503,23 +519,33 @@ fn test_config_extension_connection_binds_stored_grant_to_saved_endpoint() {
         let other =
             McpFixture::requiring_header("authorization", "Bearer fixture-access-token").await;
         // This legacy inline value is intentionally absent from the Desktop's wire draft.
-        let entry = json!({
+        let mut entry = json!({
             "enabled": false,
             "type": "streamable_http",
             "name": "saved-oauth",
             "uri": "$FIXTURE_URL",
             "envs": {"FIXTURE_URL": saved.url}
         });
-        goose::config::extensions::set_extension(serde_json::from_value(entry).unwrap());
-        let credentials = json!({
+        goose::config::extensions::set_extension(serde_json::from_value(entry.clone()).unwrap());
+        let mut credentials = json!({
             "client_id": "fixture",
             "token_response": {"access_token": "fixture-access-token", "token_type": "bearer"}
         });
-        goose::config::Config::global()
+        let config = goose::config::Config::global();
+        config
             .set_secret("oauth_creds_saved-oauth", &credentials)
             .unwrap();
         let mut params = http_connection_test("saved-oauth", "$FIXTURE_URL", 5);
         params["configKey"] = json!("saved-oauth");
+        // A legacy grant has no recorded endpoint.
+        let legacy = send_custom(conn.cx(), TEST_CONNECTION, params.clone())
+            .await
+            .unwrap();
+        assert_eq!(legacy["status"], "failed");
+        credentials["resource_url"] = json!(saved.url);
+        config
+            .set_secret("oauth_creds_saved-oauth", &credentials)
+            .unwrap();
         assert_eq!(
             send_custom(conn.cx(), TEST_CONNECTION, params.clone())
                 .await
@@ -527,11 +553,20 @@ fn test_config_extension_connection_binds_stored_grant_to_saved_endpoint() {
             "connected"
         );
         params["envOverrides"] = json!({"FIXTURE_URL":other.url});
-        let rejected = send_custom(conn.cx(), TEST_CONNECTION, params)
+        let rejected = send_custom(conn.cx(), TEST_CONNECTION, params.clone())
             .await
             .unwrap();
         assert_eq!(rejected["status"], "failed");
         assert!(rejected["message"].as_str().unwrap().contains("401"));
+        // The name and URL template are unchanged, but now resolve to a different server.
+        entry["envs"]["FIXTURE_URL"] = json!(other.url);
+        goose::config::extensions::set_extension(serde_json::from_value(entry).unwrap());
+        params.as_object_mut().unwrap().remove("envOverrides");
+        let moved = send_custom(conn.cx(), TEST_CONNECTION, params)
+            .await
+            .unwrap();
+        assert_eq!(moved["status"], "failed");
+        assert!(moved["message"].as_str().unwrap().contains("401"));
     });
 }
 
@@ -548,11 +583,17 @@ fn test_config_extension_connection_uses_working_dir_and_redacts_process_errors(
     ] {
         std::fs::write(
             dir.path().join("diagnose.sh"),
-            format!("echo 'Missing addon in {label}:' \"$TEST_VALUE\" >&2; exit 1"),
+            format!("echo 'Missing addon in {label}:' \"$TEST_VALUE\" \"$GOOSE_FIXTURE_DATABASE_URL\" >&2; exit 1"),
         )
         .unwrap();
     }
-    let _guard = env_lock::lock_env([("GOOSE_WORKING_DIR", default_dir.path().to_str())]);
+    let _guard = env_lock::lock_env([
+        ("GOOSE_WORKING_DIR", default_dir.path().to_str()),
+        (
+            "GOOSE_FIXTURE_DATABASE_URL",
+            Some("postgresql://fixture:db-fixture-pass@host/data"),
+        ),
+    ]);
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let conn = connection_test_client().await;
@@ -582,7 +623,7 @@ fn test_config_extension_connection_uses_working_dir_and_redacts_process_errors(
                 message.contains(&format!("Missing addon in {label}: [REDACTED]")),
                 "{message}"
             );
-            assert!(!message.contains(secret));
+            assert!(!message.contains(secret) && !message.contains("db-fixture-pass"));
             params.as_object_mut().unwrap().remove("configKey");
             params["envOverrides"] = json!({"TEST_VALUE":"draft-fixture-secret"});
         }
@@ -651,6 +692,63 @@ fn test_config_extension_connection_timeout_closes_stalled_transport() {
             .await
             .expect("test transport stayed open")
             .unwrap();
+    });
+}
+
+#[test]
+#[serial]
+fn test_config_extension_connection_negotiates_stdio_before_a_session() {
+    use serde_json::json;
+    let fixture = binary::build_bin("goose-test-support", "mcp_fixture_server");
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let conn = connection_test_client().await;
+        let params = json!({"extension":{
+            "type":"mcp", "server":{"name":"fixture","command":fixture,"env":[],
+            "args":["stdio", "2025-11-25"]}, "timeout":5
+        }});
+        assert_eq!(
+            send_custom(conn.cx(), TEST_CONNECTION, params)
+                .await
+                .unwrap(),
+            json!({"status":"connected","protocolVersion":"2025-11-25"})
+        );
+    });
+}
+
+#[test]
+#[cfg(unix)]
+#[serial]
+fn test_config_extension_connection_timeout_stops_stdio_child() {
+    use serde_json::json;
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let conn = connection_test_client().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let params = json!({"extension":{
+            "type":"mcp", "server":{"name":"stalled","command":"sh","env":[],
+            "args":["-c", "echo $$ > \"$1\"; exec sleep 15", "fixture", pid_file]}, "timeout":1
+        }});
+        let result = send_custom(conn.cx(), TEST_CONNECTION, params)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(result["message"].as_str().unwrap().contains("timed out"));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("test child stayed alive after its connection timed out");
     });
 }
 

@@ -4,6 +4,7 @@ use rmcp::model::ProtocolVersion;
 use rmcp::service::ClientInitializeError;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionTestError {
@@ -19,6 +20,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         self: &Arc<Self>,
         config: &C,
         client: &ClientContext,
+        use_stored_grant: bool,
     ) -> Result<ProtocolVersion, ConnectionTestError> {
         let manager = Arc::clone(self);
         let config = config.clone();
@@ -33,7 +35,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
                     .map_err(|_| {
                         ConnectionTestError::Failed("Could not start the connection test.".into())
                     })?;
-                runtime.block_on(manager.probe(&config, &client))
+                runtime.block_on(manager.probe(&config, &client, use_stored_grant))
             })
         })
         .await
@@ -44,6 +46,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         &self,
         config: &C,
         client: &ClientContext,
+        use_stored_grant: bool,
     ) -> Result<ProtocolVersion, ConnectionTestError> {
         let Some(transport) = config.transport() else {
             return Err(ConnectionTestError::Failed(
@@ -55,33 +58,48 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
             | ExtensionConfig::StreamableHttp { timeout, .. } => self.timeout(*timeout),
         };
         let handshake = async {
-            let resolved = self.resolve_transport(config).await.map_err(|_| {
+            let mut resolved = self.resolve_transport(config).await.map_err(|_| {
                 ConnectionTestError::Failed(
                     "Could not resolve the MCP configuration. Check its environment variable references.".into()
                 )
             })?;
+            if let Some(ExtensionConfig::StreamableHttp {
+                uri, name, headers, ..
+            }) = &mut resolved
+            {
+                if use_stored_grant {
+                    if let Some(token) = self
+                        .host
+                        .auth()
+                        .and_then(|auth| auth.stored_access_token(name, uri))
+                    {
+                        headers.insert("Authorization".into(), format!("Bearer {token}"));
+                    }
+                }
+            }
             let sensitive = resolved.as_ref().map(sensitive_values).unwrap_or_default();
-            let extension = self
-                .start_resolved(config, resolved, None, None, client)
+            self.start_resolved(config, resolved, None, None, client)
                 .await
-                .map_err(|error| connection_error(error, &sensitive))?;
-            extension
-                .server_info
-                .map(|info| info.protocol_version)
-                .ok_or_else(|| {
-                    ConnectionTestError::Failed(
-                        "The MCP server did not report a protocol version.".into(),
-                    )
-                })
+                .map_err(|error| connection_error(error, &sensitive))
         };
-        tokio::time::timeout(timeout, handshake)
+        let extension = tokio::time::timeout(timeout, handshake)
             .await
             .map_err(|_| {
                 ConnectionTestError::Failed(format!(
                     "MCP initialization timed out after {} seconds.",
                     timeout.as_secs()
                 ))
-            })?
+            })??;
+        // Stateful HTTP servers need a DELETE before the test runtime exits.
+        let _ = tokio::time::timeout(Duration::from_secs(2), extension.client.shutdown()).await;
+        extension
+            .server_info
+            .map(|info| info.protocol_version)
+            .ok_or_else(|| {
+                ConnectionTestError::Failed(
+                    "The MCP server did not report a protocol version.".into(),
+                )
+            })
     }
 }
 
@@ -98,14 +116,18 @@ fn sensitive_values(transport: &ExtensionConfig) -> Vec<String> {
                 }
             }
             // A stdio child also inherits Goose's process environment.
-            values.extend(std::env::vars_os().filter_map(|(key, value)| {
-                let key = key.to_string_lossy().to_ascii_uppercase();
-                ["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"]
-                    .iter()
-                    .any(|part| key.contains(part))
-                    .then(|| value.into_string().ok())
-                    .flatten()
-            }));
+            for (_, value) in std::env::vars_os() {
+                if let Ok(value) = value.into_string() {
+                    if value.contains("://") {
+                        if let Ok(url) = url::Url::parse(&value) {
+                            values.extend(url.password().map(str::to_owned));
+                        }
+                    }
+                    if value.len() >= 4 {
+                        values.push(value);
+                    }
+                }
+            }
             envs
         }
         ExtensionConfig::StreamableHttp {
@@ -130,7 +152,7 @@ fn sensitive_values(transport: &ExtensionConfig) -> Vec<String> {
     let mut values: Vec<_> = values
         .into_iter()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && value.len() <= 4096)
         .collect();
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
@@ -190,7 +212,25 @@ fn initialization_error(
     if let LegacyFallbackFailed { fallback, .. } = error {
         return initialization_error(fallback, sensitive);
     }
-    if error.is_authorization_required() || error.auth_challenge().is_some() {
+    if let Some(challenge) = error.auth_challenge() {
+        return if challenge
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+        {
+            ConnectionTestError::SignInRequired
+        } else {
+            let code = if error.is_authorization_required() {
+                401
+            } else {
+                403
+            };
+            ConnectionTestError::Failed(format!(
+                "The MCP endpoint rejected the configured credentials (HTTP {code})."
+            ))
+        };
+    }
+    if error.is_authorization_required() {
         return ConnectionTestError::SignInRequired;
     }
     let message = match error {

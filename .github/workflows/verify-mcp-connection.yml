@@ -23,7 +23,9 @@ jobs:
           rustflags: ""
       - run: sudo apt-get update -qq && sudo apt-get install -y libdbus-1-dev libxcb1-dev
       - name: Real local MCP fixtures through ACP
-        run: cargo test --locked -p goose --features rustls-tls --test acp_custom_requests_test test_config_extension_connection
+        run: |
+          cargo build --locked -p goose-test-support --bin mcp_fixture_server
+          cargo test --locked -p goose --features rustls-tls --test acp_custom_requests_test test_config_extension_connection
       - name: Check ACP schema from the dispatch table
         run: |
           cargo run --locked -p goose --features rustls-tls --bin generate-acp-schema > /dev/null
